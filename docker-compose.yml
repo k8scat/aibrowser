@@ -1,0 +1,17 @@
+services:
+  browser:
+    build: .
+    image: aibrowser:dev
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AIBROWSER_TOKEN: ${AIBROWSER_TOKEN:?请先 export AIBROWSER_TOKEN（至少 24 位）}
+      BROWSER_URL_ALLOWLIST: ${BROWSER_URL_ALLOWLIST:-}
+      BROWSER_START_URL: ${BROWSER_START_URL:-about:blank}
+    volumes:
+      - browser-data:/data
+    shm_size: "1gb"
+    restart: unless-stopped
+
+volumes:
+  browser-data:

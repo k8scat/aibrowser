@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# 启动前准备：校验访问令牌、渲染 nginx 配置和 Chromium 策略、清理 profile 残留锁，然后交给 supervisord。
+set -euo pipefail
+
+RUNTIME_DIR=/tmp/aibrowser
+mkdir -p "$RUNTIME_DIR/nginx" /data/profile /data/downloads
+
+# ---- 访问令牌 ----
+deny_rule='"000" 0;'
+token="${AIBROWSER_TOKEN:-}"
+if [ "${AIBROWSER_AUTH_DISABLED:-false}" = "true" ]; then
+  echo "[aibrowser] 警告：AIBROWSER_AUTH_DISABLED=true，8080 上的 CDP 和 VNC 无需鉴权，只能在本机调试时使用" >&2
+  deny_rule=''
+  token="${token:-auth-disabled-placeholder}"
+elif ! [[ "$token" =~ ^[A-Za-z0-9_-]{24,}$ ]]; then
+  echo "[aibrowser] AIBROWSER_TOKEN 未设置或不合法：至少 24 位，只能包含字母、数字、_ 和 -" >&2
+  exit 64
+fi
+
+sed -e "s|__TOKEN__|${token}|g" -e "s|__DENY_RULE__|${deny_rule}|g" \
+  /etc/aibrowser/nginx.conf.template >"$RUNTIME_DIR/nginx/nginx.conf"
+
+# ---- Chromium 企业策略 ----
+python3 - <<'PY'
+import json, os
+policy = {
+    "DefaultBrowserSettingEnabled": False,
+    "MetricsReportingEnabled": False,
+    "PasswordManagerEnabled": False,
+    "TranslateEnabled": False,
+    "BrowserSignin": 0,
+    "SyncDisabled": True,
+    "DownloadDirectory": "/data/downloads",
+    "PromptForDownloadLocation": False,
+}
+allow = [x.strip() for x in os.environ.get("BROWSER_URL_ALLOWLIST", "").split(",") if x.strip()]
+if allow:
+    # 只允许访问白名单域名；about:/chrome: 页面保留，避免新标签页和崩溃页被拦。
+    policy["URLBlocklist"] = ["*"]
+    policy["URLAllowlist"] = allow + ["about:blank", "chrome://*"]
+with open("/etc/chromium/policies/managed/aibrowser.json", "w") as f:
+    json.dump(policy, f, ensure_ascii=False, indent=2)
+PY
+
+# ---- profile 残留锁 ----
+# K8s 重建 Pod 后主机名会变，Chromium 会认为 profile 被“另一台电脑”占用而拒绝启动。
+rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie
+
+exec /usr/bin/supervisord -n -c /etc/aibrowser/supervisord.conf

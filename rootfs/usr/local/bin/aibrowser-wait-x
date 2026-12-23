@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# 等待 Xvnc 创建 X socket，最多等 30 秒。
+set -euo pipefail
+display_num="${DISPLAY#:}"
+display_num="${display_num%%.*}"
+for _ in $(seq 1 300); do
+  [ -S "/tmp/.X11-unix/X${display_num}" ] && exit 0
+  sleep 0.1
+done
+echo "[aibrowser] 等待 X 显示 ${DISPLAY} 超时" >&2
+exit 1

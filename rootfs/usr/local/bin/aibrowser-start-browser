@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# 等 X 显示就绪后启动 Chromium。浏览器生命周期由 supervisord 负责，崩溃后自动拉起；
+# 自动化程序只通过 CDP 连接，不自己 launch 浏览器，这样人工接管和自动化看到的是同一个会话。
+set -euo pipefail
+
+/usr/local/bin/aibrowser-wait-x
+
+rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie
+
+args=(
+  --user-data-dir=/data/profile
+  --remote-debugging-address=127.0.0.1
+  --remote-debugging-port=9222
+  --no-first-run
+  --no-default-browser-check
+  --disable-dev-shm-usage
+  --disable-background-timer-throttling
+  --disable-backgrounding-occluded-windows
+  --disable-renderer-backgrounding
+  --disable-blink-features=AutomationControlled
+  --disable-features=Translate,MediaRouter
+  --password-store=basic
+  --log-level=3
+  --lang="${BROWSER_LANG:-zh-CN}"
+  --window-position=0,0
+  --window-size="${SCREEN_WIDTH:-1440},${SCREEN_HEIGHT:-900}"
+  --start-maximized
+)
+
+if [ "${BROWSER_NO_SANDBOX:-true}" = "true" ]; then
+  args+=(--no-sandbox)
+fi
+if [ -n "${BROWSER_PROXY:-}" ]; then
+  args+=(--proxy-server="${BROWSER_PROXY}")
+fi
+if [ -n "${BROWSER_EXTRA_ARGS:-}" ]; then
+  # shellcheck disable=SC2206
+  args+=(${BROWSER_EXTRA_ARGS})
+fi
+
+# 容器里没有 dbus，Chromium 会反复报连接失败，只是噪音。
+export DBUS_SESSION_BUS_ADDRESS=disabled:
+exec /usr/bin/chromium "${args[@]}" "${BROWSER_START_URL:-about:blank}"

@@ -1,0 +1,12 @@
+{
+  "name": "aibrowser-smoke",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0",
+    "ws": "8.18.3"
+  }
+}

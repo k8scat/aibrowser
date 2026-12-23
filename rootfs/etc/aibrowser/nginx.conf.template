@@ -1,0 +1,92 @@
+# 由 aibrowser-entrypoint 渲染到 /tmp/aibrowser/nginx/nginx.conf。__TOKEN__ / __DENY_RULE__ 为占位符。
+worker_processes 1;
+pid /tmp/aibrowser/nginx/nginx.pid;
+error_log /dev/stderr warn;
+
+events { worker_connections 256; }
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  sendfile on;
+  # Chromium 的 DevTools HTTP 服务拒绝 HTTP/1.0，nginx 反代默认是 1.0。
+  proxy_http_version 1.1;
+
+  client_body_temp_path /tmp/aibrowser/nginx/client_body;
+  proxy_temp_path       /tmp/aibrowser/nginx/proxy;
+  fastcgi_temp_path     /tmp/aibrowser/nginx/fastcgi;
+  uwsgi_temp_path       /tmp/aibrowser/nginx/uwsgi;
+  scgi_temp_path        /tmp/aibrowser/nginx/scgi;
+
+  # 日志只记路径，不记 query，避免 ?token= 落进日志。
+  log_format aibrowser '$remote_addr "$request_method $uri" $status $body_bytes_sent $request_time';
+  access_log /dev/stdout aibrowser;
+
+  # ---- 鉴权：Bearer 头、Cookie、?token= 三选一 ----
+  map $http_authorization $ab_auth_header { default 0; "Bearer __TOKEN__" 1; }
+  map $cookie_aibrowser_token   $ab_auth_cookie { default 0; "__TOKEN__" 1; }
+  map $arg_token          $ab_auth_arg    { default 0; "__TOKEN__" 1; }
+  map "$ab_auth_header$ab_auth_cookie$ab_auth_arg" $ab_authorized { default 1; __DENY_RULE__ }
+  map $ab_auth_arg $ab_set_cookie { default ""; 1 "aibrowser_token=__TOKEN__; Path=/; HttpOnly; SameSite=Lax"; }
+
+  map $http_upgrade $connection_upgrade { default upgrade; "" close; }
+
+  server {
+    listen 8080;
+    server_tokens off;
+
+    location = /healthz {
+      access_log off;
+      proxy_pass http://127.0.0.1:9222/json/version;
+      proxy_set_header Host localhost;
+    }
+
+    # 人工接管入口：/?token=xxx 写入 Cookie 后跳到 noVNC。
+    location = / {
+      if ($ab_authorized = 0) { return 401; }
+      add_header Set-Cookie $ab_set_cookie;
+      return 302 /vnc/vnc.html?autoconnect=1&resize=scale&reconnect=1&path=websockify;
+    }
+
+    location /vnc/ {
+      if ($ab_authorized = 0) { return 401; }
+      alias /usr/share/novnc/;
+      index vnc.html;
+    }
+
+    # noVNC 1.6 把 path 当作相对页面的路径，实际请求是 /vnc/websockify；两种都接住。
+    location ~ ^/(vnc/)?websockify$ {
+      if ($ab_authorized = 0) { return 401; }
+      proxy_pass http://127.0.0.1:6080;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection $connection_upgrade;
+      proxy_read_timeout 1d;
+      proxy_send_timeout 1d;
+    }
+
+    # CDP 发现接口。Chromium 只接受 Host 为 localhost/IP 的请求，返回的 ws 地址要改写成外部地址，
+    # 这样 Playwright connectOverCDP("http://host:8080") 拿到的 webSocketDebuggerUrl 仍走 nginx。
+    location ~ ^/json(/version|/list)?/?$ {
+      if ($ab_authorized = 0) { return 401; }
+      proxy_pass http://127.0.0.1:9222;
+      proxy_set_header Host localhost;
+      proxy_set_header Accept-Encoding "";
+      sub_filter_types application/json;
+      sub_filter_once off;
+      sub_filter "localhost/devtools/" "$http_host/devtools/";
+    }
+
+    location /devtools/ {
+      if ($ab_authorized = 0) { return 401; }
+      proxy_pass http://127.0.0.1:9222;
+      proxy_set_header Host localhost;
+      proxy_set_header Origin "";
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection $connection_upgrade;
+      proxy_read_timeout 1d;
+      proxy_send_timeout 1d;
+    }
+
+    location / { return 404; }
+  }
+}
