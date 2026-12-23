@@ -1,4 +1,5 @@
 test/node_modules
+manager/
 **/__pycache__
 **/*.py[cod]
 *.log

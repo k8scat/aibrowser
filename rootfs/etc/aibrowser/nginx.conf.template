@@ -9,6 +9,7 @@ http {
   include /etc/nginx/mime.types;
   default_type application/octet-stream;
   sendfile on;
+  map_hash_bucket_size 256;
   # Chromium 的 DevTools HTTP 服务拒绝 HTTP/1.0，nginx 反代默认是 1.0。
   proxy_http_version 1.1;
 
