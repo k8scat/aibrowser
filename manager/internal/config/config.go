@@ -58,7 +58,7 @@ func Load(getenv func(string) string) (Config, error) {
 		APIToken:           strings.TrimSpace(getenv("AIBROWSER_MANAGER_API_TOKEN")),
 		Driver:             strings.ToLower(get("AIBROWSER_MANAGER_DRIVER", "docker")),
 		DataDir:            get("AIBROWSER_MANAGER_DATA_DIR", "/data"),
-		BrowserImage:       get("AIBROWSER_MANAGER_BROWSER_IMAGE", "ghcr.io/k8scat/aibrowser:v0.3.0"),
+		BrowserImage:       get("AIBROWSER_MANAGER_BROWSER_IMAGE", "ghcr.io/k8scat/aibrowser:v0.3.1"),
 		ShmSize:            get("AIBROWSER_MANAGER_SHM_SIZE", "1Gi"),
 		MaxInstances:       8,
 		AdoptLegacy:        get("AIBROWSER_MANAGER_ADOPT_LEGACY", "true") == "true",

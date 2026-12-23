@@ -243,8 +243,8 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 	})
 
 	proxyPrefix := "/v1/instances/" + url.PathEscape(inst.InstanceID) + "/novnc/"
-	wsPath := strings.TrimPrefix(proxyPrefix+"websockify", "/")
-	novncSrc := proxyPrefix + "vnc.html?autoconnect=1&resize=scale&reconnect=1&path=" + url.QueryEscape(wsPath)
+	// noVNC 1.6 将 path 参数当作相对 vnc.html 所在目录的相对路径解析，因此此处必须传相对名 websockify
+	novncSrc := proxyPrefix + "vnc.html?autoconnect=1&resize=scale&reconnect=1&path=websockify"
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>%s - Browser Handoff</title><style>html,body,iframe{margin:0;width:100%%;height:100%%;border:0;background:#111}</style><iframe src="%s" allow="clipboard-read; clipboard-write"></iframe>`, htmlEscape(inst.Name), novncSrc)

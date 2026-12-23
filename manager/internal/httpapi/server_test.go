@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -196,7 +197,22 @@ func TestProfilePersistenceAndInstanceRemountLifecycle(t *testing.T) {
 		t.Fatalf("profile cdp proxy rewrite failed: %d %s", resp.StatusCode, raw)
 	}
 
-	// 5. 验证 noVNC 网关反代
+	// 5. 验证 handoff 页面内嵌的 noVNC path 参数为相对路径 path=websockify（避免 noVNC 1.6 拼接出重复前缀）以及 noVNC 网关反代
+	handoffReq, err := http.NewRequest(http.MethodGet, apiSrv.URL+inst1.HandoffURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffResp, err := http.DefaultClient.Do(handoffReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoffHTML, _ := io.ReadAll(handoffResp.Body)
+	_ = handoffResp.Body.Close()
+	wantSrc := `/v1/instances/` + inst1.InstanceID + `/novnc/vnc.html?autoconnect=1&resize=scale&reconnect=1&path=websockify`
+	if handoffResp.StatusCode != http.StatusOK || !strings.Contains(string(handoffHTML), wantSrc) {
+		t.Fatalf("handoff iframe src mismatch: status=%d html=%s", handoffResp.StatusCode, handoffHTML)
+	}
+
 	resp, raw = call(http.MethodGet, "/v1/instances/"+inst1.InstanceID+"/novnc/vnc.html", "")
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "noVNC UI") {
 		t.Fatalf("novnc proxy failed: %d %s", resp.StatusCode, raw)

@@ -59,16 +59,23 @@ console.log("== 2. 新建浏览器容器实例（同时创建持久化 Profile�
   // 检验 handoff 页面与 Cookie 授权 noVNC / websockify
   const handoffRes = await fetch(base + res.json.handoff_url);
   assert.equal(handoffRes.status, 200);
+  const handoffHtml = await handoffRes.text();
+  const srcMatch = handoffHtml.match(/<iframe[^>]*\bsrc="([^"]+)"/i);
+  assert.ok(srcMatch, handoffHtml);
+  const iframeUrl = new URL(srcMatch[1], base);
+  assert.equal(iframeUrl.searchParams.get("path"), "websockify", srcMatch[1]);
+  const resolvedWsHttpUrl = new URL(iframeUrl.searchParams.get("path"), iframeUrl);
+  assert.equal(resolvedWsHttpUrl.pathname, `/v1/instances/${firstInstanceId}/novnc/websockify`);
   const setCookie = handoffRes.headers.get("set-cookie") || "";
   const cookiePair = setCookie.split(";")[0];
   assert.ok(cookiePair.includes(`aibrowser_handoff_${firstInstanceId}=`), setCookie);
 
-  const vncRes = await fetch(`${base}/v1/instances/${firstInstanceId}/novnc/vnc.html`, {
+  const vncRes = await fetch(iframeUrl.toString(), {
     headers: { Cookie: cookiePair },
   });
   assert.equal(vncRes.status, 200);
 
-  const wsUrl = base.replace(/^http/, "ws") + `/v1/instances/${firstInstanceId}/novnc/websockify`;
+  const wsUrl = resolvedWsHttpUrl.toString().replace(/^http/, "ws");
   const banner = await new Promise((resolve, reject) => {
     const ws = new WebSocket(wsUrl, ["binary"], { headers: { Cookie: cookiePair } });
     const timer = setTimeout(() => reject(new Error("websockify 超时")), 6000);
