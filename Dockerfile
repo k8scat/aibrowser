@@ -45,6 +45,10 @@ ENV DISPLAY=:99 \
     AIBROWSER_TOKEN= \
     AIBROWSER_AUTH_DISABLED=false
 
+LABEL org.opencontainers.image.source="https://github.com/k8scat/aibrowser" \
+      org.opencontainers.image.description="Headful Chromium container runtime with CDP, noVNC handoff, and token auth" \
+      org.opencontainers.image.licenses="MIT"
+
 USER browser
 WORKDIR /home/browser
 VOLUME ["/data"]

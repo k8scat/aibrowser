@@ -4,7 +4,7 @@
 
 适合需要长期保持登录、偶尔要人工处理验证码或滑块的自动化场景：浏览器常驻在容器里，profile 落在卷上，自动化和人工随时切换。
 
-预构建镜像：`ghcr.io/k8scat/aibrowser`（linux/amd64、linux/arm64，由 GitHub Actions 发布；CI 跑通前请本地 `make build`）。
+预构建镜像：`ghcr.io/k8scat/aibrowser`（`linux/amd64`、`linux/arm64`，按 Git tag 发布）。
 
 ## 结构
 
@@ -57,7 +57,7 @@ const context = browser.contexts()[0]; // 持久化 profile 的默认 context，
 | `BROWSER_LANG` | `zh-CN` | 浏览器界面语言和 `Accept-Language` |
 | `BROWSER_START_URL` | `about:blank` | 启动后打开的页面 |
 | `BROWSER_PROXY` | 空 | 传给 `--proxy-server` |
-| `BROWSER_URL_ALLOWLIST` | 空 | 逗号分隔的 Chromium URL 模式；设置后只允许访问这些地址，例如 `meituan.com,*.meituan.com,*.meituan.net` |
+| `BROWSER_URL_ALLOWLIST` | 空 | 逗号分隔的 Chromium URL 模式；设置后只允许访问这些地址，例如 `example.com,*.example.com` |
 | `BROWSER_EXTRA_ARGS` | 空 | 追加的 Chromium 启动参数 |
 | `BROWSER_NO_SANDBOX` | `true` | 容器默认没有 user namespace，保持 `--no-sandbox` |
 | `TZ` | `Asia/Shanghai` | 时区 |
@@ -81,7 +81,18 @@ AIBROWSER_EXPECT_COOKIE=1 AIBROWSER_URL=http://127.0.0.1:8080 AIBROWSER_TOKEN=$A
 
 ## 发布
 
-GitHub Actions（`.github/workflows/image.yml`）：PR 和 main 分支构建 amd64 镜像并跑 `make smoke`；main 分支和 `v*` 标签会构建 amd64 + arm64 并推送到 `ghcr.io/k8scat/aibrowser`（`latest`、`sha-<commit>`、版本号）。
+镜像版本通过 Git tag（`vX.Y.Z`）管理，推送 tag 后触发 GitHub Actions（`.github/workflows/image.yml`）构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并推送到 `ghcr.io/k8scat/aibrowser`：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+生成的镜像标签示例（以 `v0.1.0` 为例）：`v0.1.0`、`0.1.0`、`v0.1`、`0.1`、`latest`（带 `-rc` / `-beta` 等预发布后缀的 tag 不会覆盖 `latest`）。发布流水线不捆绑回归测试，发版前在本地单独执行 `make smoke`。
+
+## 许可证
+
+[MIT](./LICENSE)
 
 ## 已知限制
 
