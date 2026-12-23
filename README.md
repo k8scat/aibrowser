@@ -4,7 +4,7 @@
 
 适合需要长期保持登录、偶尔要人工处理验证码或滑块的自动化场景：浏览器常驻在容器里，profile 落在卷上，自动化和人工随时切换。
 
-预构建镜像：`ghcr.io/k8scat/aibrowser`（linux/amd64、linux/arm64）。
+预构建镜像：`ghcr.io/k8scat/aibrowser`（linux/amd64、linux/arm64，由 GitHub Actions 发布；CI 跑通前请本地 `make build`）。
 
 ## 结构
 
