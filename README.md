@@ -10,14 +10,15 @@
 
 ```
 8080 (nginx，唯一对外端口，令牌鉴权)
- ├─ /healthz           → 9222/json/version（不鉴权）
- ├─ /json/*、/devtools/* → 127.0.0.1:9222  Chromium CDP
- ├─ /?token=…          → 写 Cookie 后跳转 noVNC
- ├─ /vnc/*             → /usr/share/novnc 静态页
- └─ /websockify        → 127.0.0.1:6080 websockify → 127.0.0.1:5900 Xvnc
+ ├─ /healthz              → 9222/json/version（不鉴权）
+ ├─ /json/*、/devtools/*  → 127.0.0.1:9222   Chromium CDP
+ ├─ /v1/*                 → 127.0.0.1:18080  文件、桌面录屏与浏览器状态接口
+ ├─ /?token=…             → 写 Cookie 后跳转 noVNC
+ ├─ /vnc/*                → /usr/share/novnc 静态页
+ └─ /websockify           → 127.0.0.1:6080 websockify → 127.0.0.1:5900 Xvnc
 ```
 
-进程由 supervisord 管理，崩溃后自动拉起：`Xvnc :99` → `openbox` → `chromium` → `websockify` → `nginx`。所有进程都以 uid 1000（`browser`）运行。
+进程由 supervisord 管理，崩溃后自动拉起：`Xvnc :99` → `openbox` → `chromium` → `aibrowser-api` → `websockify` → `nginx`。所有进程都以 uid 1000（`browser`）运行。
 
 ## 构建与运行
 
@@ -47,12 +48,64 @@ const context = browser.contexts()[0]; // 持久化 profile 的默认 context，
 
 `browser.close()` 只断开 CDP 连接，不会关掉容器里的浏览器。
 
+## HTTP 接口
+
+所有 `/v1/*` 接口均通过 `8080` 端口对外提供，鉴权方式与 CDP 一致（`Authorization: Bearer $AIBROWSER_TOKEN`、Cookie `aibrowser_token` 或 `?token=`）。所有文件类路径均限定在 `/data` 下，且禁止通过文件接口直接读写 `/data/profile`。
+
+### 文件上传、下载与列表
+
+- `POST /v1/file/upload`：支持 `multipart/form-data`（字段 `file` 与可选 `path`，默认保存到 `/data/uploads/<文件名>`）、`application/octet-stream`（配合 `?path=`）以及 JSON（`path`、`content`、`encoding: "utf-8" | "base64"`）。
+- `GET /v1/file/list?path=/data/downloads`（或 `POST /v1/file/list`）：列出目录内容，默认列出 `/data/downloads`。
+- `GET /v1/file/download?path=/data/downloads/report.pdf`：下载文件流（支持 `HEAD` 与 `Range` 分片请求）。
+- `POST /v1/file/delete`（或 `DELETE /v1/file/delete?path=…`）：删除指定文件。
+
+```bash
+# 上传文件供网页选择上传
+curl -H "Authorization: Bearer $AIBROWSER_TOKEN" \
+  -F "file=@./sample.pdf" \
+  http://127.0.0.1:8080/v1/file/upload
+
+# 查看并取回浏览器下载产物
+curl -H "Authorization: Bearer $AIBROWSER_TOKEN" \
+  "http://127.0.0.1:8080/v1/file/list?path=downloads"
+curl -L -H "Authorization: Bearer $AIBROWSER_TOKEN" \
+  "http://127.0.0.1:8080/v1/file/download?path=downloads/report.pdf" -o report.pdf
+```
+
+### 桌面录屏
+
+- `POST /v1/display/record`：基于 `ffmpeg` 录制整个 X11 桌面并输出 H.264 MP4，`action` 支持 `start`、`status`、`stop`；`start` 可选参数：`save_path`（默认 `/data/recordings/recording_<时间戳>.mp4`）、`fps`（1–30，默认 `10`）、`crf`（0–51，默认 `28`）、`max_duration`（秒，上限受 `AIBROWSER_RECORD_MAX_DURATION` 控制）。
+- `GET /v1/display/recordings`：列出 `/data/recordings` 下的录屏文件，停止后可通过 `/v1/file/download` 下载。
+
+```bash
+curl -X POST http://127.0.0.1:8080/v1/display/record \
+  -H "Authorization: Bearer $AIBROWSER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"start","fps":10}'
+
+curl -X POST http://127.0.0.1:8080/v1/display/record \
+  -H "Authorization: Bearer $AIBROWSER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action":"stop"}'
+```
+
+### 浏览器状态导入导出与 Cookies
+
+状态 JSON 格式与 Playwright `storageState`（`{ "cookies": [...], "origins": [{ "origin": "...", "localStorage": [...] }] }`）完全兼容：
+
+- `GET /v1/browser/state`：导出当前浏览器的全部 Cookies 与已存储域名的 `localStorage`。
+- `POST /v1/browser/state/save`：导出状态；传入 `{"path": "states/account.json"}` 时写入 `/data/states/account.json`，不传 `path` 时直接在响应中返回 `state`。
+- `POST /v1/browser/state/load`：从 `{"path": "states/account.json"}` 或内联 `{"state": {...}}` 恢复 Cookies 与 `localStorage`（`clear_existing` 默认为 `true`，设为 `false` 可增量合并）。
+- `GET /v1/browser/cookies`（可选 `?urls=` 过滤）、`POST /v1/browser/cookies`、`DELETE /v1/browser/cookies`（传 `name` 精确删除单个 Cookie，不传则清空全部 Cookies）。
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `AIBROWSER_TOKEN` | 必填 | 至少 24 位，字母、数字、`_`、`-`。支持 `Authorization: Bearer`、Cookie `aibrowser_token`、`?token=` 三种方式 |
 | `AIBROWSER_AUTH_DISABLED` | `false` | 设为 `true` 关闭鉴权，只能在本机调试时用 |
+| `AIBROWSER_MAX_UPLOAD_SIZE` | `100m` | 文件上传与状态导入的最大请求体大小（同步作用于 nginx `client_max_body_size`） |
+| `AIBROWSER_RECORD_MAX_DURATION` | `600` | 单次桌面录屏的最大时长上限（秒） |
 | `SCREEN_WIDTH` / `SCREEN_HEIGHT` | `1440` / `900` | 虚拟屏幕和浏览器窗口尺寸 |
 | `BROWSER_LANG` | `zh-CN` | 浏览器界面语言和 `Accept-Language` |
 | `BROWSER_START_URL` | `about:blank` | 启动后打开的页面 |
@@ -62,7 +115,7 @@ const context = browser.contexts()[0]; // 持久化 profile 的默认 context，
 | `BROWSER_NO_SANDBOX` | `true` | 容器默认没有 user namespace，保持 `--no-sandbox` |
 | `TZ` | `Asia/Shanghai` | 时区 |
 
-数据都在 `/data`：`/data/profile` 是 Chromium profile，`/data/downloads` 是下载目录。挂卷后 Cookie 和 localStorage 在容器重建后仍然保留；启动时会清掉 `Singleton*` 锁文件，避免换了主机名的 Pod 打不开旧 profile。
+数据都在 `/data`：`/data/profile` 是 Chromium profile，`/data/downloads` 是浏览器默认下载目录，`/data/uploads` 是文件上传默认目录，`/data/recordings` 是桌面录屏目录，`/data/states` 是状态快照目录。挂卷后 Cookie 和 localStorage 在容器重建后仍然保留；启动时会清掉 `Singleton*` 锁文件，避免换了主机名的 Pod 打不开旧 profile。
 
 ## 测试
 
@@ -96,7 +149,7 @@ git push origin v0.1.0
 
 ## 已知限制
 
-- 一个容器只有一个浏览器、一个 profile，多账号就起多个容器（K8s 里一个账号一个 StatefulSet 副本或一个 Pod）。
+- 一个容器只有一个浏览器、一个 profile；可通过 `/v1/browser/state/*` 导入导出状态来迁移或串行切换会话，但多账号同时在线仍需起多个容器（K8s 里一个账号一个 StatefulSet 副本或一个 Pod）。
 - 用的是 Debian 的 Chromium 包，版本跟随 Debian 安全更新，不能锁定具体版本；要锁版本可以换成 Playwright 的 Chromium 构建。
-- 没有录屏、没有剪贴板同步之外的文件上传下载接口，也没有 WebRTC，noVNC 在高延迟网络下会有些卡顿。
+- 没有 WebRTC，人工接管通过 noVNC 传输画面，在高延迟网络下会有些卡顿。
 - 令牌是单个共享密钥，生产使用时应该由上层服务签发一次性的接管链接，而不是把 `AIBROWSER_TOKEN` 直接给用户。

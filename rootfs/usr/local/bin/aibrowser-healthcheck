@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 容器健康检查：CDP 能返回版本信息，并且 nginx 在 8080 正常工作。
+# 容器健康检查：CDP、内部 API 与 8080 nginx 均正常工作。
 set -euo pipefail
 curl -fsS -m 3 -H 'Host: localhost' http://127.0.0.1:9222/json/version >/dev/null
+curl -fsS -m 3 http://127.0.0.1:18080/healthz >/dev/null
 curl -fsS -m 3 http://127.0.0.1:8080/healthz >/dev/null

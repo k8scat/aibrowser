@@ -3,7 +3,7 @@
 set -euo pipefail
 
 RUNTIME_DIR=/tmp/aibrowser
-mkdir -p "$RUNTIME_DIR/nginx" /data/profile /data/downloads
+mkdir -p "$RUNTIME_DIR/nginx" /data/profile /data/downloads /data/uploads /data/recordings /data/states
 
 # ---- 访问令牌 ----
 deny_rule='"000" 0;'
@@ -17,7 +17,21 @@ elif ! [[ "$token" =~ ^[A-Za-z0-9_-]{24,}$ ]]; then
   exit 64
 fi
 
-sed -e "s|__TOKEN__|${token}|g" -e "s|__DENY_RULE__|${deny_rule}|g" \
+max_upload_size="${AIBROWSER_MAX_UPLOAD_SIZE:-100m}"
+if ! [[ "$max_upload_size" =~ ^[0-9]+[kKmMgG]?$ ]]; then
+  echo "[aibrowser] AIBROWSER_MAX_UPLOAD_SIZE 不合法（示例：100m、512m、1g）：${max_upload_size}" >&2
+  exit 64
+fi
+
+record_max_duration="${AIBROWSER_RECORD_MAX_DURATION:-600}"
+if ! [[ "$record_max_duration" =~ ^[1-9][0-9]*$ ]]; then
+  echo "[aibrowser] AIBROWSER_RECORD_MAX_DURATION 不合法（必须为正整数秒）：${record_max_duration}" >&2
+  exit 64
+fi
+
+sed -e "s|__TOKEN__|${token}|g" \
+    -e "s|__DENY_RULE__|${deny_rule}|g" \
+    -e "s|__MAX_UPLOAD_SIZE__|${max_upload_size}|g" \
   /etc/aibrowser/nginx.conf.template >"$RUNTIME_DIR/nginx/nginx.conf"
 
 # ---- Chromium 企业策略 ----

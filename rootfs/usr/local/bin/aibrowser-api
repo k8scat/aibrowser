@@ -1,0 +1,1777 @@
+#!/usr/bin/env python3
+"""
+aibrowser 容器内控制面服务（仅监听 127.0.0.1:18080，对外统一由 8080 nginx 鉴权转发）。
+
+提供三组接口：
+1. 文件操作（/v1/file/*）：上传、下载、列目录、删除（限定在 /data 下且禁止访问 /data/profile）。
+2. 桌面录屏（/v1/display/record、/v1/display/recordings）：基于 ffmpeg 抓取 X11 桌面生成 MP4。
+3. 浏览器状态（/v1/browser/cookies、/v1/browser/state*）：通过本机 CDP 导入导出 Cookies 与 localStorage（兼容 Playwright storageState 格式）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import errno
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+CHUNK_SIZE = 64 * 1024
+
+
+class APIError(Exception):
+    """带 HTTP 状态码的业务异常。"""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def parse_size_bytes(raw: str, default: int = 100 * 1024 * 1024) -> int:
+    """解析类似 100m / 512k / 1g 的字节大小配置。"""
+    s = (raw or "").strip().lower()
+    if not s:
+        return default
+    m = re.fullmatch(r"(\d+)\s*([kmg]?)", s)
+    if not m:
+        return default
+    num = int(m.group(1))
+    unit = m.group(2)
+    mult = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}[unit]
+    return max(1024, num * mult)
+
+
+# ============================================================================
+# 安全路径解析（限定 /data，禁止触碰 /data/profile）
+# ============================================================================
+
+
+class DataDirGuard:
+    """统一管理 /data 下的路径解析与沙箱边界校验。"""
+
+    PROTECTED_TOP_DIRS = ("downloads", "uploads", "recordings", "states", "profile")
+
+    def __init__(self, data_dir: str) -> None:
+        self.root = os.path.realpath(data_dir)
+        self.profile_dir = os.path.join(self.root, "profile")
+        self.downloads_dir = os.path.join(self.root, "downloads")
+        self.uploads_dir = os.path.join(self.root, "uploads")
+        self.recordings_dir = os.path.join(self.root, "recordings")
+        self.states_dir = os.path.join(self.root, "states")
+        self.origins_meta_file = os.path.join(self.states_dir, ".origins.json")
+        self.ensure_dirs()
+
+    def ensure_dirs(self) -> None:
+        for d in (
+            self.root,
+            self.downloads_dir,
+            self.uploads_dir,
+            self.recordings_dir,
+            self.states_dir,
+        ):
+            os.makedirs(d, exist_ok=True)
+
+    def resolve(self, raw_path: str, *, allow_root: bool = False) -> str:
+        """将传入的绝对或相对路径解析为 /data 内的真实路径，越界或访问 profile 均拒绝。"""
+        if not raw_path or not isinstance(raw_path, str):
+            raise APIError(HTTPStatus.BAD_REQUEST, "缺少有效的 path 参数")
+        if "\x00" in raw_path:
+            raise APIError(HTTPStatus.BAD_REQUEST, "path 包含非法字符")
+
+        cleaned = raw_path.strip()
+        if not cleaned:
+            raise APIError(HTTPStatus.BAD_REQUEST, "path 不能为空")
+
+        if os.path.isabs(cleaned):
+            candidate = os.path.normpath(cleaned)
+        else:
+            candidate = os.path.normpath(os.path.join(self.root, cleaned))
+
+        # 先检查字面规范路径，再检查 realpath（同时阻断 ../ 与软链接逃逸）
+        for checked in (candidate, os.path.realpath(candidate)):
+            if checked != self.root and not checked.startswith(self.root + os.sep):
+                raise APIError(HTTPStatus.FORBIDDEN, "路径超出 /data 允许范围")
+            if checked == self.profile_dir or checked.startswith(self.profile_dir + os.sep):
+                raise APIError(
+                    HTTPStatus.FORBIDDEN,
+                    "禁止通过文件接口直接访问 /data/profile，请使用 /v1/browser/state 接口",
+                )
+
+        real = os.path.realpath(candidate)
+        if not allow_root and real == self.root:
+            raise APIError(HTTPStatus.BAD_REQUEST, "path 不能是 /data 根目录本身")
+        return real
+
+
+# ============================================================================
+# 流式 multipart/form-data 解析（兼容 Python 3.11/3.13+，不依赖已移除的 cgi 模块）
+# ============================================================================
+
+
+def _parse_header_params(value: str) -> tuple[str, dict[str, str]]:
+    parts = [p.strip() for p in value.split(";")]
+    main = parts[0].lower() if parts else ""
+    params: dict[str, str] = {}
+    for item in parts[1:]:
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        params[k] = v
+    if "filename*" in params:
+        ext = params["filename*"]
+        if "''" in ext:
+            enc, encoded = ext.split("''", 1)
+            try:
+                params["filename"] = urllib.parse.unquote(encoded, encoding=enc or "utf-8")
+            except LookupError:
+                params["filename"] = urllib.parse.unquote(encoded)
+    return main, params
+
+
+def parse_multipart_upload(
+    rfile: Any,
+    content_type: str,
+    content_length: int,
+    temp_dir: str,
+) -> tuple[dict[str, str], str | None, str | None, int]:
+    """
+    流式解析 multipart/form-data，把首个 file 字段直接落入临时文件，避免大文件占满内存。
+    返回: (文本字段字典, 临时文件路径, 原始文件名, 文件字节数)
+    """
+    _, ct_params = _parse_header_params(content_type)
+    boundary_str = ct_params.get("boundary", "")
+    if not boundary_str:
+        raise APIError(HTTPStatus.BAD_REQUEST, "multipart/form-data 缺少 boundary")
+
+    boundary = ("--" + boundary_str).encode("utf-8")
+    delim = b"\r\n" + boundary
+    remaining = content_length
+    buf = b""
+
+    def read_more(size: int = CHUNK_SIZE) -> int:
+        nonlocal remaining, buf
+        if remaining <= 0:
+            return 0
+        chunk = rfile.read(min(size, remaining))
+        if not chunk:
+            remaining = 0
+            return 0
+        remaining -= len(chunk)
+        buf += chunk
+        return len(chunk)
+
+    # 定位起始 boundary
+    while boundary not in buf and read_more() > 0:
+        if len(buf) > 1024 * 1024:
+            raise APIError(HTTPStatus.BAD_REQUEST, "multipart 起始边界过长或格式错误")
+
+    idx = buf.find(boundary)
+    if idx == -1:
+        raise APIError(HTTPStatus.BAD_REQUEST, "未找到 multipart 起始边界")
+    buf = buf[idx + len(boundary) :]
+
+    fields: dict[str, str] = {}
+    tmp_file_path: str | None = None
+    upload_filename: str | None = None
+    upload_size = 0
+
+    try:
+        while True:
+            while len(buf) < 4 and read_more() > 0:
+                pass
+            if buf.startswith(b"--"):
+                break
+            if buf.startswith(b"\r\n"):
+                buf = buf[2:]
+            elif buf.startswith(b"\n"):
+                buf = buf[1:]
+
+            # 读取当前 part 的头部
+            while b"\r\n\r\n" not in buf and read_more() > 0:
+                if len(buf) > 256 * 1024:
+                    raise APIError(HTTPStatus.BAD_REQUEST, "multipart 字段头过大")
+
+            hdr_end = buf.find(b"\r\n\r\n")
+            if hdr_end == -1:
+                break
+            raw_headers = buf[:hdr_end].decode("utf-8", errors="replace")
+            buf = buf[hdr_end + 4 :]
+
+            disp_params: dict[str, str] = {}
+            for line in raw_headers.split("\r\n"):
+                if ":" not in line:
+                    continue
+                hk, hv = line.split(":", 1)
+                if hk.strip().lower() == "content-disposition":
+                    _, disp_params = _parse_header_params(hv.strip())
+
+            field_name = disp_params.get("name", "")
+            filename = disp_params.get("filename")
+            is_file_part = filename is not None or field_name == "file"
+
+            if is_file_part and tmp_file_path is None:
+                upload_filename = os.path.basename(filename or "upload.bin") or "upload.bin"
+                fd, tmp_file_path = tempfile.mkstemp(prefix=".upload-", dir=temp_dir)
+                with os.fdopen(fd, "wb") as out_f:
+                    keep_tail = len(delim) + 8
+                    while True:
+                        dpos = buf.find(delim)
+                        if dpos != -1:
+                            if dpos > 0:
+                                out_f.write(buf[:dpos])
+                                upload_size += dpos
+                            buf = buf[dpos + len(delim) :]
+                            break
+                        if len(buf) > keep_tail:
+                            flush_len = len(buf) - keep_tail
+                            out_f.write(buf[:flush_len])
+                            upload_size += flush_len
+                            buf = buf[flush_len:]
+                        if read_more() == 0:
+                            raise APIError(HTTPStatus.BAD_REQUEST, "multipart 流提前结束，缺少结束边界")
+            else:
+                val_chunks: list[bytes] = []
+                val_len = 0
+                keep_tail = len(delim) + 8
+                while True:
+                    dpos = buf.find(delim)
+                    if dpos != -1:
+                        if dpos > 0:
+                            val_chunks.append(buf[:dpos])
+                        buf = buf[dpos + len(delim) :]
+                        break
+                    if len(buf) > keep_tail:
+                        flush_len = len(buf) - keep_tail
+                        if not is_file_part:
+                            val_len += flush_len
+                            if val_len > 1024 * 1024:
+                                raise APIError(HTTPStatus.BAD_REQUEST, "multipart 表单文本字段过大")
+                            val_chunks.append(buf[:flush_len])
+                        buf = buf[flush_len:]
+                    if read_more() == 0:
+                        raise APIError(HTTPStatus.BAD_REQUEST, "multipart 流提前结束，缺少结束边界")
+                if field_name and not is_file_part:
+                    fields[field_name] = b"".join(val_chunks).decode("utf-8", errors="replace")
+
+        # 消费剩余尾字节
+        while remaining > 0:
+            if read_more() == 0:
+                break
+
+        return fields, tmp_file_path, upload_filename, upload_size
+    except Exception:
+        if tmp_file_path and os.path.exists(tmp_file_path):
+            try:
+                os.unlink(tmp_file_path)
+            except OSError:
+                pass
+        raise
+
+
+# ============================================================================
+# 桌面录屏管理器（ffmpeg x11grab -> H.264 MP4）
+# ============================================================================
+
+
+class RecordingManager:
+    """管理单实例 X11 桌面录屏生命周期。"""
+
+    def __init__(
+        self,
+        guard: DataDirGuard,
+        max_duration_limit: float = 600.0,
+        input_format: str = "x11grab",
+    ) -> None:
+        self.guard = guard
+        self.max_duration_limit = max(1.0, float(max_duration_limit))
+        self.input_format = input_format
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._current: dict[str, Any] | None = None
+
+    def _refresh_locked(self) -> None:
+        if self._proc is not None and self._current is not None:
+            rc = self._proc.poll()
+            if rc is not None:
+                now = time.time()
+                self._current["status"] = "stopped"
+                self._current["ended_at"] = now
+                self._current["duration"] = round(max(0.0, now - self._current["started_at"]), 3)
+                save_path = self._current["save_path"]
+                self._current["file_size_bytes"] = (
+                    os.path.getsize(save_path) if os.path.exists(save_path) else 0
+                )
+                self._proc = None
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        self._refresh_locked()
+        if self._current is None:
+            return {
+                "id": None,
+                "status": "idle",
+                "save_path": None,
+                "duration": 0.0,
+                "file_size_bytes": None,
+                "fps": None,
+                "crf": None,
+            }
+        snap = dict(self._current)
+        if snap["status"] == "recording":
+            snap["duration"] = round(max(0.0, time.time() - snap["started_at"]), 3)
+            save_path = snap["save_path"]
+            snap["file_size_bytes"] = os.path.getsize(save_path) if os.path.exists(save_path) else 0
+        return snap
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._refresh_locked()
+            if self._proc is not None:
+                raise APIError(
+                    HTTPStatus.CONFLICT,
+                    f"已有正在进行的录屏：{self._current['save_path'] if self._current else ''}",
+                )
+
+            fps = int(payload.get("fps") or 10)
+            if not (1 <= fps <= 30):
+                raise APIError(HTTPStatus.BAD_REQUEST, "fps 必须在 1 到 30 之间")
+
+            crf = int(payload.get("crf") or 28)
+            if not (0 <= crf <= 51):
+                raise APIError(HTTPStatus.BAD_REQUEST, "crf 必须在 0 到 51 之间")
+
+            req_max_dur = payload.get("max_duration")
+            if req_max_dur is None:
+                max_duration = self.max_duration_limit
+            else:
+                max_duration = float(req_max_dur)
+                if max_duration <= 0 or max_duration > self.max_duration_limit:
+                    raise APIError(
+                        HTTPStatus.BAD_REQUEST,
+                        f"max_duration 必须在 (0, {int(self.max_duration_limit)}] 秒范围内",
+                    )
+
+            ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            rec_id = f"{ts}_{secrets.token_hex(3)}"
+            raw_save_path = payload.get("save_path")
+            if raw_save_path:
+                save_path = self.guard.resolve(str(raw_save_path))
+                if not save_path.lower().endswith(".mp4"):
+                    raise APIError(HTTPStatus.BAD_REQUEST, "save_path 必须以 .mp4 结尾")
+            else:
+                save_path = os.path.join(self.guard.recordings_dir, f"recording_{rec_id}.mp4")
+
+            os.makedirs(os.path.dirname(save_path), exist_ok=True)
+
+            screen_w = int(payload.get("width") or os.environ.get("SCREEN_WIDTH") or 1440)
+            screen_h = int(payload.get("height") or os.environ.get("SCREEN_HEIGHT") or 900)
+            if screen_w <= 0 or screen_h <= 0:
+                raise APIError(HTTPStatus.BAD_REQUEST, "录屏宽高必须为正整数")
+
+            display = os.environ.get("DISPLAY", ":99")
+            if self.input_format == "lavfi":
+                input_args = [
+                    "-re",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=navy:s={screen_w}x{screen_h}:r={fps}",
+                ]
+            else:
+                display_target = display if "." in display else f"{display}.0"
+                input_args = [
+                    "-f",
+                    "x11grab",
+                    "-framerate",
+                    str(fps),
+                    "-video_size",
+                    f"{screen_w}x{screen_h}",
+                    "-i",
+                    display_target,
+                ]
+
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                *input_args,
+                "-t",
+                str(max_duration),
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                str(crf),
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                save_path,
+            ]
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except FileNotFoundError as exc:
+                raise APIError(HTTPStatus.SERVICE_UNAVAILABLE, "未安装 ffmpeg，无法启动录屏") from exc
+
+            # 短暂观察确认 ffmpeg 没有因参数或 DISPLAY 错误立即退出
+            time.sleep(0.25)
+            if proc.poll() is not None:
+                err_text = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace").strip()
+                raise APIError(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    f"ffmpeg 启动失败：{err_text or f'退出码 {proc.returncode}'}",
+                )
+
+            started_at = time.time()
+            self._proc = proc
+            self._current = {
+                "id": rec_id,
+                "status": "recording",
+                "save_path": save_path,
+                "started_at": started_at,
+                "ended_at": None,
+                "duration": 0.0,
+                "file_size_bytes": 0,
+                "fps": fps,
+                "crf": crf,
+                "max_duration": max_duration,
+            }
+            return self._snapshot_locked()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            self._refresh_locked()
+            proc = self._proc
+            if proc is None:
+                return self._snapshot_locked()
+
+            try:
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            finally:
+                if proc.stderr:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+
+            self._refresh_locked()
+            return self._snapshot_locked()
+
+    def list_recordings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._refresh_locked()
+            active_path = (
+                self._current["save_path"]
+                if self._current and self._current.get("status") == "recording"
+                else None
+            )
+
+        items: list[dict[str, Any]] = []
+        if not os.path.isdir(self.guard.recordings_dir):
+            return items
+        for name in sorted(os.listdir(self.guard.recordings_dir), reverse=True):
+            if name.startswith(".") or not name.lower().endswith(".mp4"):
+                continue
+            full = os.path.join(self.guard.recordings_dir, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if not os.path.isfile(full):
+                continue
+            items.append(
+                {
+                    "name": name,
+                    "path": full,
+                    "size": st.st_size,
+                    "mtime": round(st.st_mtime, 3),
+                    "recording": full == active_path,
+                }
+            )
+        return items
+
+
+# ============================================================================
+# 纯标准库本机 CDP WebSocket 客户端 + 浏览器状态（Cookies & localStorage）管理
+# ============================================================================
+
+
+class CDPError(Exception):
+    """CDP 调用错误。"""
+
+
+class LocalWebSocket:
+    """最小 RFC 6455 WebSocket 客户端（仅用于连接本机 127.0.0.1 CDP）。"""
+
+    def __init__(self, ws_url: str, timeout: float = 15.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        if parsed.scheme != "ws":
+            raise CDPError(f"仅支持 ws:// 本机调试地址：{ws_url}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9222
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise CDPError("CDP WebSocket 握手提前断开")
+            self._buf.extend(chunk)
+
+        sep = self._buf.index(b"\r\n\r\n")
+        header_block = bytes(self._buf[:sep]).decode("latin-1")
+        del self._buf[: sep + 4]
+        status_line = header_block.split("\r\n", 1)[0]
+        if " 101 " not in status_line:
+            self.close()
+            raise CDPError(f"CDP WebSocket 握手失败：{status_line}")
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected_accept.lower() not in header_block.lower():
+            self.close()
+            raise CDPError("CDP WebSocket Sec-WebSocket-Accept 校验失败")
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(CHUNK_SIZE)
+            if not chunk:
+                raise CDPError("CDP WebSocket 连接已关闭")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+
+        masked = bytearray(payload)
+        for i in range(length):
+            masked[i] ^= mask_key[i & 3]
+        self._sock.sendall(header + masked)
+
+    def send_text(self, text: str) -> None:
+        self.send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                (length,) = struct.unpack("!H", self._read_exact(2))
+            elif length == 127:
+                (length,) = struct.unpack("!Q", self._read_exact(8))
+            mask_key = self._read_exact(4) if masked else b""
+            payload = bytearray(self._read_exact(length)) if length else bytearray()
+            if masked:
+                for i in range(length):
+                    payload[i] ^= mask_key[i & 3]
+
+            if opcode == 0x9:  # Ping -> Pong
+                self.send_frame(0xA, bytes(payload))
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x8:  # Close
+                raise CDPError("CDP WebSocket 对端已关闭连接")
+            if opcode in (0x0, 0x1):
+                fragments.append(bytes(payload))
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+class CDPClient:
+    """轻量 CDP JSON-RPC 客户端。"""
+
+    def __init__(self, cdp_http_url: str = "http://127.0.0.1:9222", timeout: float = 15.0) -> None:
+        self.cdp_http_url = cdp_http_url.rstrip("/")
+        self.timeout = timeout
+        self._next_id = 0
+        self._ws = LocalWebSocket(self._discover_ws_url(), timeout=timeout)
+        self._event_handler: Callable[[dict[str, Any]], None] | None = None
+
+    def _discover_ws_url(self) -> str:
+        base_parsed = urllib.parse.urlsplit(self.cdp_http_url)
+        cdp_host = base_parsed.hostname or "127.0.0.1"
+        cdp_port = base_parsed.port or 9222
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(f"{self.cdp_http_url}/json/version")
+        try:
+            with opener.open(req, timeout=5) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            raise APIError(HTTPStatus.SERVICE_UNAVAILABLE, f"无法连接 Chromium CDP：{exc}") from exc
+        ws_url = info.get("webSocketDebuggerUrl")
+        if not ws_url:
+            raise APIError(HTTPStatus.SERVICE_UNAVAILABLE, "CDP 未返回 webSocketDebuggerUrl")
+        ws_parsed = urllib.parse.urlsplit(str(ws_url))
+        # 始终使用 cdp_http_url 的 IPv4 回环地址与端口，避免 localhost 解析到 ::1 或丢失非默认端口
+        return urllib.parse.urlunsplit(
+            ("ws", f"{cdp_host}:{cdp_port}", ws_parsed.path, ws_parsed.query, "")
+        )
+
+    def set_event_handler(self, handler: Callable[[dict[str, Any]], None] | None) -> None:
+        self._event_handler = handler
+
+    def send_nowait(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> int:
+        self._next_id += 1
+        msg: dict[str, Any] = {"id": self._next_id, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self._ws.send_text(json.dumps(msg, ensure_ascii=False))
+        return self._next_id
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        call_id = self.send_nowait(method, params=params, session_id=session_id)
+        deadline = time.time() + self.timeout
+        while time.time() < deadline:
+            raw = self._ws.recv_text()
+            msg = json.loads(raw)
+            if "id" in msg:
+                if msg["id"] == call_id:
+                    if "error" in msg:
+                        err = msg["error"]
+                        raise CDPError(f"{method} 调用失败：{err.get('message', err)}")
+                    return msg.get("result") or {}
+                continue
+            if "method" in msg and self._event_handler is not None:
+                self._event_handler(msg)
+        raise CDPError(f"{method} 调用超时")
+
+    def close(self) -> None:
+        self._ws.close()
+
+    def __enter__(self) -> "CDPClient":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-_:\[\]]+$")
+_LEVELDB_ORIGIN_RE = re.compile(rb"(?:META:|_)(https?://[A-Za-z0-9.\-_:\[\]]+)")
+
+
+def normalize_origin(raw: str) -> str | None:
+    """校验并规范化 http(s) origin（去掉末尾路径与默认端口）。"""
+    if not raw or not isinstance(raw, str):
+        return None
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port and not ((parsed.scheme == "http" and port == 80) or (parsed.scheme == "https" and port == 443)):
+        origin = f"{parsed.scheme}://{host}:{port}"
+    else:
+        origin = f"{parsed.scheme}://{host}"
+    return origin if _ORIGIN_RE.match(origin) else None
+
+
+def format_cdp_cookie(c: dict[str, Any]) -> dict[str, Any]:
+    """把 CDP Cookie 转为兼容 Playwright storageState 的结构。"""
+    expires = c.get("expires")
+    if not c.get("session") and expires is not None and float(expires) > 0:
+        exp_val: float | int = float(expires)
+    else:
+        exp_val = -1
+    out: dict[str, Any] = {
+        "name": c.get("name", ""),
+        "value": c.get("value", ""),
+        "domain": c.get("domain", ""),
+        "path": c.get("path", "/"),
+        "expires": exp_val,
+        "httpOnly": bool(c.get("httpOnly", False)),
+        "secure": bool(c.get("secure", False)),
+    }
+    same_site = c.get("sameSite")
+    if same_site in ("Strict", "Lax", "None"):
+        out["sameSite"] = same_site
+    return out
+
+
+def to_cdp_cookie_param(c: dict[str, Any]) -> dict[str, Any]:
+    """把 Playwright / AIO 风格的 Cookie 输入转换为 CDP Network.CookieParam。"""
+    if not isinstance(c, dict):
+        raise APIError(HTTPStatus.BAD_REQUEST, "cookie 条目必须是 JSON 对象")
+    name = c.get("name")
+    value = c.get("value")
+    if not name or value is None:
+        raise APIError(HTTPStatus.BAD_REQUEST, "cookie 必须包含非空 name 和 value")
+
+    param: dict[str, Any] = {
+        "name": str(name),
+        "value": str(value),
+    }
+    url = c.get("url")
+    domain = c.get("domain")
+    if url:
+        param["url"] = str(url)
+    if domain:
+        param["domain"] = str(domain)
+    if not url and not domain:
+        raise APIError(HTTPStatus.BAD_REQUEST, f"cookie {name!r} 必须提供 domain 或 url")
+
+    param["path"] = str(c.get("path") or "/")
+    if "secure" in c and c["secure"] is not None:
+        param["secure"] = bool(c["secure"])
+    if "httpOnly" in c and c["httpOnly"] is not None:
+        param["httpOnly"] = bool(c["httpOnly"])
+
+    same_site = c.get("sameSite")
+    if same_site:
+        ss_map = {"strict": "Strict", "lax": "Lax", "none": "None"}
+        mapped = ss_map.get(str(same_site).strip().lower())
+        if not mapped:
+            raise APIError(HTTPStatus.BAD_REQUEST, f"不支持的 sameSite 值：{same_site}")
+        param["sameSite"] = mapped
+
+    expires = c.get("expires")
+    if expires is not None:
+        exp_num = float(expires)
+        # Playwright 会话态 cookie 的 expires 为 -1，CDP 会话态 cookie 应省略 expires
+        if exp_num > 0:
+            param["expires"] = exp_num
+    return param
+
+
+class BrowserStateManager:
+    """管理 Chromium Cookies 与各 Origin localStorage 的导入导出。"""
+
+    def __init__(self, guard: DataDirGuard, cdp_http_url: str = "http://127.0.0.1:9222") -> None:
+        self.guard = guard
+        self.cdp_http_url = cdp_http_url
+        self._lock = threading.Lock()
+
+    def _load_tracked_origins(self) -> set[str]:
+        if not os.path.exists(self.guard.origins_meta_file):
+            return set()
+        try:
+            with open(self.guard.origins_meta_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, list):
+                return {o for item in raw if (o := normalize_origin(str(item)))}
+        except (OSError, ValueError):
+            pass
+        return set()
+
+    def _save_tracked_origins(self, origins: set[str]) -> None:
+        try:
+            with open(self.guard.origins_meta_file, "w", encoding="utf-8") as f:
+                json.dump(sorted(origins), f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _discover_leveldb_origins(self) -> set[str]:
+        """从 Chromium Local Storage LevelDB 文件中扫描已落盘的 http(s) origin。"""
+        found: set[str] = set()
+        leveldb_dir = os.path.join(self.guard.profile_dir, "Default", "Local Storage", "leveldb")
+        if not os.path.isdir(leveldb_dir):
+            return found
+        try:
+            names = os.listdir(leveldb_dir)
+        except OSError:
+            return found
+        for name in names:
+            if not (name.endswith(".ldb") or name.endswith(".log")):
+                continue
+            fpath = os.path.join(leveldb_dir, name)
+            try:
+                with open(fpath, "rb") as f:
+                    data = f.read(8 * 1024 * 1024)
+            except OSError:
+                continue
+            for m in _LEVELDB_ORIGIN_RE.finditer(data):
+                norm = normalize_origin(m.group(1).decode("ascii", errors="ignore"))
+                if norm:
+                    found.add(norm)
+        return found
+
+    def _discover_open_page_targets(self, cdp: CDPClient) -> dict[str, str]:
+        """返回当前已打开页面 {origin: targetId}。"""
+        res = cdp.call("Target.getTargets")
+        mapping: dict[str, str] = {}
+        for t in res.get("targetInfos") or []:
+            if t.get("type") != "page":
+                continue
+            origin = normalize_origin(t.get("url") or "")
+            if origin and origin not in mapping:
+                mapping[origin] = t["targetId"]
+        return mapping
+
+    def _with_temp_intercepted_tab(
+        self,
+        cdp: CDPClient,
+        fn: Callable[[str], None],
+    ) -> None:
+        """创建单个后台临时标签页并启用仅匹配 *__aibrowser_state__* 的 Fetch 拦截，零公网请求读写 localStorage。"""
+        created = cdp.call("Target.createTarget", {"url": "about:blank", "background": True})
+        target_id = created["targetId"]
+        empty_html_b64 = base64.b64encode(b"<!doctype html><html><body></body></html>").decode("ascii")
+        try:
+            attached = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+            session_id = attached["sessionId"]
+
+            def on_event(evt: dict[str, Any]) -> None:
+                if evt.get("method") == "Fetch.requestPaused":
+                    req_id = (evt.get("params") or {}).get("requestId")
+                    if req_id:
+                        cdp.send_nowait(
+                            "Fetch.fulfillRequest",
+                            {
+                                "requestId": req_id,
+                                "responseCode": 200,
+                                "responseHeaders": [
+                                    {"name": "content-type", "value": "text/html; charset=utf-8"}
+                                ],
+                                "body": empty_html_b64,
+                            },
+                            session_id=evt.get("sessionId"),
+                        )
+
+            cdp.set_event_handler(on_event)
+            cdp.call("Page.enable", session_id=session_id)
+            cdp.call("Fetch.enable", {"patterns": [{"urlPattern": "*__aibrowser_state__*"}]}, session_id=session_id)
+            fn(session_id)
+        finally:
+            cdp.set_event_handler(None)
+            try:
+                cdp.call("Target.closeTarget", {"targetId": target_id})
+            except Exception:
+                pass
+
+    def _navigate_intercepted(self, cdp: CDPClient, sid: str, origin: str) -> bool:
+        """在已开启 Fetch 拦截的临时标签页中导航到指定 origin，并确认文档安全源已切换就绪。"""
+        nav = cdp.call("Page.navigate", {"url": f"{origin}/__aibrowser_state__"}, session_id=sid)
+        if nav.get("errorText"):
+            return False
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            res = cdp.call(
+                "Runtime.evaluate",
+                {"expression": "window.location.origin", "returnByValue": True},
+                session_id=sid,
+            )
+            cur = normalize_origin(str((res.get("result") or {}).get("value") or ""))
+            if cur == origin:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def get_cookies(self, urls_filter: list[str] | None = None) -> list[dict[str, Any]]:
+        with self._lock, CDPClient(self.cdp_http_url) as cdp:
+            raw_cookies = cdp.call("Storage.getCookies").get("cookies") or []
+        cookies = [format_cdp_cookie(c) for c in raw_cookies]
+        if urls_filter:
+            hosts = set()
+            for u in urls_filter:
+                p = urllib.parse.urlsplit(u.strip())
+                h = (p.hostname or u.strip()).lower().lstrip(".")
+                if h:
+                    hosts.add(h)
+            if hosts:
+                cookies = [
+                    c
+                    for c in cookies
+                    if any(
+                        h == c["domain"].lower().lstrip(".")
+                        or h.endswith("." + c["domain"].lower().lstrip("."))
+                        for h in hosts
+                    )
+                ]
+        return cookies
+
+    def set_cookies(self, cookies: list[dict[str, Any]]) -> int:
+        if not isinstance(cookies, list):
+            raise APIError(HTTPStatus.BAD_REQUEST, "cookies 必须是数组")
+        params = [to_cdp_cookie_param(c) for c in cookies]
+        with self._lock, CDPClient(self.cdp_http_url) as cdp:
+            if params:
+                cdp.call("Storage.setCookies", {"cookies": params})
+        return len(params)
+
+    def delete_cookies(
+        self,
+        *,
+        name: str | None = None,
+        domain: str | None = None,
+        url: str | None = None,
+        path: str | None = None,
+    ) -> None:
+        with self._lock, CDPClient(self.cdp_http_url) as cdp:
+            if not name:
+                cdp.call("Storage.clearCookies")
+                return
+            # 按指定名称（及可选 domain/url/path）精确删除，避免误清空全部 Cookie
+            created = cdp.call("Target.createTarget", {"url": "about:blank", "background": True})
+            target_id = created["targetId"]
+            try:
+                attached = cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+                sid = attached["sessionId"]
+                del_params: dict[str, Any] = {"name": name}
+                if domain:
+                    del_params["domain"] = domain
+                if url:
+                    del_params["url"] = url
+                if path:
+                    del_params["path"] = path
+                cdp.call("Network.deleteCookies", del_params, session_id=sid)
+            finally:
+                try:
+                    cdp.call("Target.closeTarget", {"targetId": target_id})
+                except Exception:
+                    pass
+
+    def export_state(self, filter_origins: list[str] | None = None) -> dict[str, Any]:
+        with self._lock, CDPClient(self.cdp_http_url) as cdp:
+            raw_cookies = cdp.call("Storage.getCookies").get("cookies") or []
+            cookies = [format_cdp_cookie(c) for c in raw_cookies]
+            open_pages = self._discover_open_page_targets(cdp)
+
+            if filter_origins is not None:
+                candidate_origins = sorted(
+                    {o for item in filter_origins if (o := normalize_origin(str(item)))}
+                )
+            else:
+                discovered = set(open_pages.keys())
+                discovered |= self._load_tracked_origins()
+                discovered |= self._discover_leveldb_origins()
+                candidate_origins = sorted(discovered)
+
+            origins_out: list[dict[str, Any]] = []
+            need_temp_tab: list[str] = []
+
+            # 1. 已打开的同源页面直接读取，无需切页
+            for origin in candidate_origins:
+                tid = open_pages.get(origin)
+                if not tid:
+                    need_temp_tab.append(origin)
+                    continue
+                try:
+                    att = cdp.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+                    sid = att["sessionId"]
+                    try:
+                        eval_res = cdp.call(
+                            "Runtime.evaluate",
+                            {
+                                "expression": "JSON.stringify(Object.entries(window.localStorage))",
+                                "returnByValue": True,
+                            },
+                            session_id=sid,
+                        )
+                        raw_entries = (eval_res.get("result") or {}).get("value")
+                        if raw_entries:
+                            pairs = json.loads(raw_entries)
+                            if pairs:
+                                origins_out.append(
+                                    {
+                                        "origin": origin,
+                                        "localStorage": [{"name": k, "value": v} for k, v in pairs],
+                                    }
+                                )
+                    finally:
+                        try:
+                            cdp.call("Target.detachFromTarget", {"sessionId": sid})
+                        except Exception:
+                            pass
+                except Exception:
+                    need_temp_tab.append(origin)
+
+            # 2. 未打开的 origin 统一复用单个 Fetch 拦截后台标签页离线读取
+            if need_temp_tab:
+                def read_missing(sid: str) -> None:
+                    for origin in need_temp_tab:
+                        try:
+                            if not self._navigate_intercepted(cdp, sid, origin):
+                                continue
+                            eval_res = cdp.call(
+                                "Runtime.evaluate",
+                                {
+                                    "expression": "JSON.stringify(Object.entries(window.localStorage))",
+                                    "returnByValue": True,
+                                },
+                                session_id=sid,
+                            )
+                            raw_entries = (eval_res.get("result") or {}).get("value")
+                            if raw_entries:
+                                pairs = json.loads(raw_entries)
+                                if pairs:
+                                    origins_out.append(
+                                        {
+                                            "origin": origin,
+                                            "localStorage": [{"name": k, "value": v} for k, v in pairs],
+                                        }
+                                    )
+                        except Exception:
+                            continue
+
+                self._with_temp_intercepted_tab(cdp, read_missing)
+
+            origins_out.sort(key=lambda x: x["origin"])
+            if origins_out:
+                tracked = self._load_tracked_origins() | {x["origin"] for x in origins_out}
+                self._save_tracked_origins(tracked)
+
+            return {"cookies": cookies, "origins": origins_out}
+
+    def import_state(self, state: dict[str, Any], *, clear_existing: bool = True) -> dict[str, int]:
+        if not isinstance(state, dict):
+            raise APIError(HTTPStatus.BAD_REQUEST, "state 必须是包含 cookies / origins 的 JSON 对象")
+
+        raw_cookies = state.get("cookies")
+        if raw_cookies is None:
+            raw_cookies = []
+        if not isinstance(raw_cookies, list):
+            raise APIError(HTTPStatus.BAD_REQUEST, "state.cookies 必须是数组")
+
+        raw_origins = state.get("origins")
+        if raw_origins is None:
+            raw_origins = []
+        if not isinstance(raw_origins, list):
+            raise APIError(HTTPStatus.BAD_REQUEST, "state.origins 必须是数组")
+
+        cookie_params = [to_cdp_cookie_param(c) for c in raw_cookies]
+        parsed_origins: list[tuple[str, list[tuple[str, str]]]] = []
+        for entry in raw_origins:
+            if not isinstance(entry, dict):
+                raise APIError(HTTPStatus.BAD_REQUEST, "state.origins 元素必须是对象")
+            origin = normalize_origin(str(entry.get("origin") or ""))
+            if not origin:
+                raise APIError(HTTPStatus.BAD_REQUEST, f"无效的 origin：{entry.get('origin')!r}")
+            ls_items = entry.get("localStorage") or []
+            if not isinstance(ls_items, list):
+                raise APIError(HTTPStatus.BAD_REQUEST, f"origin {origin} 的 localStorage 必须是数组")
+            kv_list: list[tuple[str, str]] = []
+            for kv in ls_items:
+                if not isinstance(kv, dict) or "name" not in kv or "value" not in kv:
+                    raise APIError(HTTPStatus.BAD_REQUEST, f"origin {origin} 的 localStorage 条目缺少 name/value")
+                kv_list.append((str(kv["name"]), str(kv["value"])))
+            parsed_origins.append((origin, kv_list))
+
+        with self._lock, CDPClient(self.cdp_http_url) as cdp:
+            open_pages = self._discover_open_page_targets(cdp)
+            tracked = self._load_tracked_origins()
+
+            if clear_existing:
+                cdp.call("Storage.clearCookies")
+                known_to_clear = (
+                    set(open_pages.keys())
+                    | tracked
+                    | self._discover_leveldb_origins()
+                    | {o for o, _ in parsed_origins}
+                )
+                for origin in known_to_clear:
+                    try:
+                        cdp.call(
+                            "Storage.clearDataForOrigin",
+                            {"origin": origin, "storageTypes": "local_storage"},
+                        )
+                    except Exception:
+                        pass
+                tracked = set()
+
+            if cookie_params:
+                cdp.call("Storage.setCookies", {"cookies": cookie_params})
+
+            if parsed_origins:
+                def write_origins(sid: str) -> None:
+                    for origin, kv_list in parsed_origins:
+                        if not self._navigate_intercepted(cdp, sid, origin):
+                            raise APIError(
+                                HTTPStatus.BAD_GATEWAY,
+                                f"无法载入 origin {origin}（可能受 BROWSER_URL_ALLOWLIST 限制）",
+                            )
+                        js_payload = json.dumps(kv_list, ensure_ascii=False)
+                        expr = (
+                            "(() => {"
+                            + ("window.localStorage.clear();" if clear_existing else "")
+                            + f"for (const [k, v] of {js_payload}) window.localStorage.setItem(k, v);"
+                            + "return window.localStorage.length;"
+                            + "})()"
+                        )
+                        eval_res = cdp.call(
+                            "Runtime.evaluate",
+                            {"expression": expr, "returnByValue": True},
+                            session_id=sid,
+                        )
+                        if "exceptionDetails" in eval_res:
+                            raise APIError(
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                                f"写入 {origin} localStorage 失败：{eval_res['exceptionDetails']}",
+                            )
+
+                self._with_temp_intercepted_tab(cdp, write_origins)
+                tracked |= {o for o, _ in parsed_origins}
+
+            self._save_tracked_origins(tracked)
+
+        return {"cookie_count": len(cookie_params), "origin_count": len(parsed_origins)}
+
+
+# ============================================================================
+# HTTP 路由处理器
+# ============================================================================
+
+
+class AIBrowserAPIApp:
+    """聚合文件、录屏与浏览器状态管理器。"""
+
+    def __init__(
+        self,
+        data_dir: str,
+        cdp_url: str,
+        max_upload_bytes: int,
+        max_record_duration: float,
+        record_input_format: str = "x11grab",
+    ) -> None:
+        self.guard = DataDirGuard(data_dir)
+        self.max_upload_bytes = max_upload_bytes
+        self.recorder = RecordingManager(
+            self.guard,
+            max_duration_limit=max_record_duration,
+            input_format=record_input_format,
+        )
+        self.browser_state = BrowserStateManager(self.guard, cdp_http_url=cdp_url)
+
+
+def make_handler(app: AIBrowserAPIApp) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # 统一走 nginx 访问日志，内部异常在对应分支输出到 stderr
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any], *, head_only: bool = False) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def _ok(self, data: Any = None, message: str = "ok") -> None:
+            self._send_json(HTTPStatus.OK, {"success": True, "message": message, "data": data})
+
+        def _read_json_body(self, *, allow_empty: bool = False) -> dict[str, Any]:
+            cl_raw = self.headers.get("Content-Length")
+            if cl_raw is None:
+                if allow_empty:
+                    return {}
+                raise APIError(HTTPStatus.LENGTH_REQUIRED, "请求缺少 Content-Length")
+            length = int(cl_raw)
+            if length == 0:
+                if allow_empty:
+                    return {}
+                raise APIError(HTTPStatus.BAD_REQUEST, "JSON 请求体不能为空")
+            if length > app.max_upload_bytes:
+                raise APIError(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    f"请求体超过最大限制（{app.max_upload_bytes} bytes）",
+                )
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                raise APIError(HTTPStatus.BAD_REQUEST, f"JSON 解析失败：{exc}") from exc
+            if not isinstance(parsed, dict):
+                raise APIError(HTTPStatus.BAD_REQUEST, "JSON 请求体顶层必须是对象")
+            return parsed
+
+        def _dispatch(self, method: str) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            route = parsed.path.rstrip("/") or "/"
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+
+            try:
+                if route == "/healthz" and method in ("GET", "HEAD"):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"success": True, "message": "ok", "data": {"status": "ok"}},
+                        head_only=(method == "HEAD"),
+                    )
+                    return
+
+                # ---- 文件接口 ----
+                if route == "/v1/file/upload" and method == "POST":
+                    self._handle_file_upload(query)
+                    return
+                if route == "/v1/file/list" and method in ("GET", "POST"):
+                    self._handle_file_list(method, query)
+                    return
+                if route == "/v1/file/download" and method in ("GET", "HEAD"):
+                    self._handle_file_download(query, head_only=(method == "HEAD"))
+                    return
+                if route == "/v1/file/delete" and method in ("POST", "DELETE"):
+                    self._handle_file_delete(method, query)
+                    return
+
+                # ---- 录屏接口 ----
+                if route == "/v1/display/record" and method == "POST":
+                    self._handle_display_record()
+                    return
+                if route == "/v1/display/recordings" and method == "GET":
+                    self._ok({"recordings": app.recorder.list_recordings()})
+                    return
+
+                # ---- 浏览器状态与 Cookies 接口 ----
+                if route == "/v1/browser/cookies":
+                    if method == "GET":
+                        urls_raw = query.get("urls", [""])[0]
+                        urls = [u for u in urls_raw.split(",") if u.strip()] if urls_raw else None
+                        self._ok({"cookies": app.browser_state.get_cookies(urls)})
+                        return
+                    if method == "POST":
+                        body = self._read_json_body()
+                        count = app.browser_state.set_cookies(body.get("cookies"))
+                        self._ok({"cookie_count": count})
+                        return
+                    if method == "DELETE":
+                        body = self._read_json_body(allow_empty=True)
+                        name = body.get("name") or (query.get("name") or [None])[0]
+                        domain = body.get("domain") or (query.get("domain") or [None])[0]
+                        url = body.get("url") or (query.get("url") or [None])[0]
+                        path = body.get("path") or (query.get("path") or [None])[0]
+                        app.browser_state.delete_cookies(name=name, domain=domain, url=url, path=path)
+                        self._ok({"deleted": name or "*"})
+                        return
+
+                if route == "/v1/browser/state" and method == "GET":
+                    origins_raw = query.get("origins", [""])[0]
+                    origins = [o for o in origins_raw.split(",") if o.strip()] if origins_raw else None
+                    state = app.browser_state.export_state(filter_origins=origins)
+                    self._ok(state)
+                    return
+
+                if route == "/v1/browser/state/save" and method == "POST":
+                    self._handle_state_save()
+                    return
+
+                if route == "/v1/browser/state/load" and method == "POST":
+                    self._handle_state_load()
+                    return
+
+                raise APIError(HTTPStatus.NOT_FOUND, f"未知接口或方法：{method} {route}")
+            except APIError as err:
+                self._send_json(
+                    err.status,
+                    {"success": False, "message": err.message, "data": None},
+                    head_only=(method == "HEAD"),
+                )
+            except CDPError as err:
+                self._send_json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"success": False, "message": str(err), "data": None},
+                    head_only=(method == "HEAD"),
+                )
+            except BrokenPipeError:
+                return
+            except Exception as exc:
+                print(f"[aibrowser-api] 未预期错误 ({method} {route}): {exc}", file=sys.stderr)
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"success": False, "message": f"内部错误：{exc}", "data": None},
+                    head_only=(method == "HEAD"),
+                )
+
+        def _handle_file_upload(self, query: dict[str, list[str]]) -> None:
+            app.guard.ensure_dirs()
+            cl_raw = self.headers.get("Content-Length")
+            if cl_raw is None:
+                raise APIError(HTTPStatus.LENGTH_REQUIRED, "上传请求缺少 Content-Length")
+            content_length = int(cl_raw)
+            if content_length < 0:
+                raise APIError(HTTPStatus.BAD_REQUEST, "无效的 Content-Length")
+            if content_length > app.max_upload_bytes:
+                raise APIError(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    f"上传大小超过限制（{app.max_upload_bytes} bytes）",
+                )
+
+            ctype = (self.headers.get("Content-Type") or "").strip()
+            ctype_main = ctype.split(";", 1)[0].strip().lower()
+            query_path = (query.get("path") or [None])[0]
+
+            if ctype_main == "multipart/form-data":
+                fields, tmp_path, filename, _ = parse_multipart_upload(
+                    self.rfile, ctype, content_length, app.guard.uploads_dir
+                )
+                if not tmp_path:
+                    raise APIError(HTTPStatus.BAD_REQUEST, "multipart 请求中未找到上传文件字段")
+                try:
+                    raw_dest = fields.get("path") or query_path
+                    dest = self._resolve_upload_dest(raw_dest, filename or "upload.bin")
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    os.replace(tmp_path, dest)
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+            elif ctype_main == "application/json":
+                body = self._read_json_body()
+                raw_dest = body.get("path") or body.get("file") or query_path
+                if not raw_dest:
+                    raise APIError(HTTPStatus.BAD_REQUEST, "JSON 上传必须提供 path")
+                dest = app.guard.resolve(str(raw_dest))
+                if os.path.isdir(dest):
+                    raise APIError(HTTPStatus.BAD_REQUEST, "目标 path 是目录，无法直接写入文件")
+                content = body.get("content")
+                if content is None:
+                    raise APIError(HTTPStatus.BAD_REQUEST, "JSON 上传必须提供 content")
+                encoding = str(body.get("encoding") or "utf-8").lower()
+                if encoding == "base64":
+                    try:
+                        data_bytes = base64.b64decode(str(content), validate=True)
+                    except Exception as exc:
+                        raise APIError(HTTPStatus.BAD_REQUEST, f"base64 解码失败：{exc}") from exc
+                elif encoding == "utf-8":
+                    data_bytes = str(content).encode("utf-8")
+                else:
+                    raise APIError(HTTPStatus.BAD_REQUEST, f"不支持的 encoding：{encoding}")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".upload-", dir=os.path.dirname(dest))
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(data_bytes)
+                    os.replace(tmp_path, dest)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+            else:
+                if not query_path:
+                    raise APIError(
+                        HTTPStatus.BAD_REQUEST,
+                        "二进制流上传需通过 ?path= 指定目标文件路径，或改用 multipart/form-data",
+                    )
+                dest = app.guard.resolve(query_path)
+                if os.path.isdir(dest):
+                    raise APIError(HTTPStatus.BAD_REQUEST, "目标 path 是目录，请指定具体文件名")
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(prefix=".upload-", dir=os.path.dirname(dest))
+                try:
+                    rem = content_length
+                    with os.fdopen(fd, "wb") as out_f:
+                        while rem > 0:
+                            chunk = self.rfile.read(min(CHUNK_SIZE, rem))
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            rem -= len(chunk)
+                    os.replace(tmp_path, dest)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+
+            st = os.stat(dest)
+            self._ok(
+                {
+                    "name": os.path.basename(dest),
+                    "path": dest,
+                    "size": st.st_size,
+                    "mtime": round(st.st_mtime, 3),
+                }
+            )
+
+        def _resolve_upload_dest(self, raw_dest: str | None, fallback_name: str) -> str:
+            safe_name = os.path.basename(fallback_name.strip()) or "upload.bin"
+            if not raw_dest or not str(raw_dest).strip():
+                return app.guard.resolve(os.path.join(app.guard.uploads_dir, safe_name))
+            raw_str = str(raw_dest).strip()
+            resolved = app.guard.resolve(raw_str, allow_root=True)
+            if raw_str.endswith("/") or os.path.isdir(resolved):
+                return app.guard.resolve(os.path.join(resolved, safe_name))
+            return app.guard.resolve(raw_str)
+
+        def _handle_file_list(self, method: str, query: dict[str, list[str]]) -> None:
+            raw_path: str | None = (query.get("path") or [None])[0]
+            if method == "POST":
+                body = self._read_json_body(allow_empty=True)
+                if body.get("path"):
+                    raw_path = str(body["path"])
+            target_dir = (
+                app.guard.resolve(raw_path, allow_root=True)
+                if raw_path
+                else app.guard.downloads_dir
+            )
+            if not os.path.exists(target_dir):
+                raise APIError(HTTPStatus.NOT_FOUND, f"目录不存在：{target_dir}")
+            if not os.path.isdir(target_dir):
+                raise APIError(HTTPStatus.BAD_REQUEST, f"路径不是目录：{target_dir}")
+
+            entries: list[dict[str, Any]] = []
+            for name in sorted(os.listdir(target_dir)):
+                if name.startswith(".upload-") or name == ".origins.json":
+                    continue
+                full = os.path.join(target_dir, name)
+                real = os.path.realpath(full)
+                if real == app.guard.profile_dir or real.startswith(app.guard.profile_dir + os.sep):
+                    continue
+                if real != app.guard.root and not real.startswith(app.guard.root + os.sep):
+                    continue
+                try:
+                    st = os.stat(real)
+                except OSError:
+                    continue
+                is_dir = os.path.isdir(real)
+                entries.append(
+                    {
+                        "name": name,
+                        "path": full,
+                        "is_dir": is_dir,
+                        "size": 0 if is_dir else st.st_size,
+                        "mtime": round(st.st_mtime, 3),
+                    }
+                )
+            self._ok({"path": target_dir, "entries": entries})
+
+        def _handle_file_download(self, query: dict[str, list[str]], *, head_only: bool) -> None:
+            raw_path = (query.get("path") or [None])[0]
+            if not raw_path:
+                raise APIError(HTTPStatus.BAD_REQUEST, "缺少 ?path= 参数")
+            target = app.guard.resolve(raw_path)
+            if not os.path.exists(target):
+                raise APIError(HTTPStatus.NOT_FOUND, f"文件不存在：{target}")
+            if os.path.isdir(target):
+                raise APIError(HTTPStatus.BAD_REQUEST, f"不能直接下载目录：{target}")
+
+            st = os.stat(target)
+            file_size = st.st_size
+            ctype, _ = mimetypes.guess_type(target)
+            ctype = ctype or "application/octet-stream"
+
+            filename = os.path.basename(target)
+            ascii_fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or "download"
+            utf8_quoted = urllib.parse.quote(filename, safe="")
+            disposition = f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_quoted}"
+
+            start = 0
+            end = file_size - 1
+            status = HTTPStatus.OK
+            range_hdr = self.headers.get("Range")
+            if range_hdr and file_size > 0:
+                m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr.strip())
+                if not m or (not m.group(1) and not m.group(2)):
+                    raise APIError(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, "无效的 Range 请求头")
+                if not m.group(1):
+                    suffix_len = int(m.group(2))
+                    start = max(0, file_size - suffix_len)
+                else:
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = min(file_size - 1, int(m.group(2)))
+                if start > end or start >= file_size:
+                    raise APIError(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE, "Range 超出文件大小")
+                status = HTTPStatus.PARTIAL_CONTENT
+
+            send_len = (end - start + 1) if file_size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(send_len))
+            self.send_header("Content-Disposition", disposition)
+            self.send_header("Accept-Ranges", "bytes")
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.end_headers()
+
+            if head_only or send_len == 0:
+                return
+
+            with open(target, "rb") as f:
+                f.seek(start)
+                rem = send_len
+                while rem > 0:
+                    chunk = f.read(min(CHUNK_SIZE, rem))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    rem -= len(chunk)
+
+        def _handle_file_delete(self, method: str, query: dict[str, list[str]]) -> None:
+            raw_path = (query.get("path") or [None])[0]
+            if method == "POST":
+                body = self._read_json_body(allow_empty=True)
+                if body.get("path"):
+                    raw_path = str(body["path"])
+            if not raw_path:
+                raise APIError(HTTPStatus.BAD_REQUEST, "缺少 path 参数")
+            target = app.guard.resolve(raw_path)
+            protected_dirs = {
+                app.guard.root,
+                app.guard.downloads_dir,
+                app.guard.uploads_dir,
+                app.guard.recordings_dir,
+                app.guard.states_dir,
+                app.guard.profile_dir,
+            }
+            if target in protected_dirs:
+                raise APIError(HTTPStatus.FORBIDDEN, "禁止删除内置顶层数据目录")
+            if not os.path.exists(target):
+                raise APIError(HTTPStatus.NOT_FOUND, f"文件不存在：{target}")
+            if os.path.isdir(target):
+                try:
+                    os.rmdir(target)
+                except OSError as exc:
+                    if exc.errno == errno.ENOTEMPTY:
+                        raise APIError(HTTPStatus.BAD_REQUEST, "目录非空，拒绝删除") from exc
+                    raise
+            else:
+                os.unlink(target)
+            self._ok({"deleted": target})
+
+        def _handle_display_record(self) -> None:
+            body = self._read_json_body()
+            action = str(body.get("action") or "").strip().lower()
+            if action == "start":
+                self._ok(app.recorder.start(body))
+            elif action == "stop":
+                self._ok(app.recorder.stop())
+            elif action == "status":
+                self._ok(app.recorder.status())
+            else:
+                raise APIError(HTTPStatus.BAD_REQUEST, "action 必须是 start、stop 或 status")
+
+        def _handle_state_save(self) -> None:
+            body = self._read_json_body(allow_empty=True)
+            filter_origins = body.get("origins")
+            if filter_origins is not None and not isinstance(filter_origins, list):
+                raise APIError(HTTPStatus.BAD_REQUEST, "origins 必须是字符串数组")
+            state = app.browser_state.export_state(filter_origins=filter_origins)
+
+            raw_path = body.get("path")
+            result: dict[str, Any] = {
+                "cookie_count": len(state["cookies"]),
+                "origin_count": len(state["origins"]),
+            }
+            if raw_path:
+                dest = app.guard.resolve(str(raw_path))
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                encoded = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+                fd, tmp_path = tempfile.mkstemp(prefix=".state-", dir=os.path.dirname(dest))
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(encoded)
+                    os.replace(tmp_path, dest)
+                finally:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                result["path"] = dest
+                result["size"] = len(encoded)
+                if body.get("include_state"):
+                    result["state"] = state
+            else:
+                result["state"] = state
+            self._ok(result)
+
+        def _handle_state_load(self) -> None:
+            body = self._read_json_body()
+            clear_existing = bool(body.get("clear_existing", True))
+            raw_path = body.get("path")
+            if raw_path:
+                src = app.guard.resolve(str(raw_path))
+                if not os.path.isfile(src):
+                    raise APIError(HTTPStatus.NOT_FOUND, f"状态文件不存在：{src}")
+                if os.path.getsize(src) > app.max_upload_bytes:
+                    raise APIError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "状态文件超过大小限制")
+                try:
+                    with open(src, "r", encoding="utf-8") as f:
+                        state_obj = json.load(f)
+                except ValueError as exc:
+                    raise APIError(HTTPStatus.BAD_REQUEST, f"状态文件 JSON 无效：{exc}") from exc
+            elif isinstance(body.get("state"), dict):
+                state_obj = body["state"]
+            elif "cookies" in body or "origins" in body:
+                state_obj = {"cookies": body.get("cookies", []), "origins": body.get("origins", [])}
+            else:
+                raise APIError(
+                    HTTPStatus.BAD_REQUEST,
+                    "请提供 path、state，或直接传入包含 cookies / origins 的 storageState 对象",
+                )
+
+            summary = app.browser_state.import_state(state_obj, clear_existing=clear_existing)
+            if raw_path:
+                summary["path"] = app.guard.resolve(str(raw_path))
+            self._ok(summary)
+
+        def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_HEAD(self) -> None:
+            self._dispatch("HEAD")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+        def do_DELETE(self) -> None:
+            self._dispatch("DELETE")
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="aibrowser 内部控制面 API 服务")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（固定本机回环）")
+    parser.add_argument("--port", type=int, default=18080, help="监听端口")
+    parser.add_argument("--data-dir", default="/data", help="持久化数据目录")
+    parser.add_argument("--cdp-url", default="http://127.0.0.1:9222", help="本机 Chromium CDP 地址")
+    parser.add_argument(
+        "--record-input-format",
+        choices=("x11grab", "lavfi"),
+        default="x11grab",
+        help="ffmpeg 视频采集输入源（生产容器固定为 x11grab）",
+    )
+    args = parser.parse_args()
+
+    max_upload_bytes = parse_size_bytes(os.environ.get("AIBROWSER_MAX_UPLOAD_SIZE", "100m"))
+    try:
+        max_record_dur = float(os.environ.get("AIBROWSER_RECORD_MAX_DURATION", "600"))
+    except ValueError:
+        max_record_dur = 600.0
+
+    app = AIBrowserAPIApp(
+        data_dir=args.data_dir,
+        cdp_url=args.cdp_url,
+        max_upload_bytes=max_upload_bytes,
+        max_record_duration=max_record_dur,
+        record_input_format=args.record_input_format,
+    )
+
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(app))
+    server.daemon_threads = True
+
+    def handle_shutdown(signum: int, _frame: Any) -> None:
+        # 容器停止前先收尾正在录制的 MP4，保证文件有完整 moov 头可正常播放
+        try:
+            app.recorder.stop()
+        except Exception:
+            pass
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_shutdown)
+    signal.signal(signal.SIGINT, handle_shutdown)
+
+    print(
+        f"[aibrowser-api] listening on http://{args.host}:{args.port} (data={app.guard.root})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        app.recorder.stop()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
